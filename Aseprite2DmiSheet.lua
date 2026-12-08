@@ -49,9 +49,10 @@
 --
 -- Cada `state = "..."` é um "icon state". A ordem dos states na folha é a mesma
 -- ordem em que aparecem aqui; cada state ocupa (dirs * frames) tiles.
--- IMPORTANTE: o texto vem comprimido (zlib/DEFLATE). O Lua do Aseprite não tem
--- zlib embutido, então hoje preservamos apenas o chunk bruto (para round-trip de
--- export). Ler os NOMES dos states exige um inflate em Lua puro (ver SKILLS.md).
+-- IMPORTANTE: o texto vem comprimido (zlib/DEFLATE). Como o Lua do Aseprite não
+-- oferece zlib embutido, este script implementa inflate e uma escrita DEFLATE
+-- determinística em Lua puro. Isso permite tanto preservar metadados existentes
+-- quanto gerar um novo chunk Description diretamente da timeline.
 -- =============================================================================
 
 -- =============================================================================
@@ -419,6 +420,177 @@ local function inflateZlib(data)
 end
 
 -- =============================================================================
+-- ESCRITA DE ZLIB E CHUNKS PNG
+-- =============================================================================
+
+--- Serializa um inteiro de 32 bits sem sinal em big-endian.
+local function packU32BE(value)
+	return string.char(
+		(value >> 24) & 0xFF,
+		(value >> 16) & 0xFF,
+		(value >> 8) & 0xFF,
+		value & 0xFF
+	)
+end
+
+--- Lê um inteiro de 32 bits sem sinal em big-endian.
+local function readU32BE(data, pos)
+	local b1, b2, b3, b4 = string.byte(data, pos, pos + 3)
+	if not b4 then
+		return nil
+	end
+	return (b1 << 24) | (b2 << 16) | (b3 << 8) | b4
+end
+
+--- Calcula Adler-32, usado no rodapé de um fluxo zlib.
+local function adler32(data)
+	local a, b = 1, 0
+	for i = 1, #data do
+		a = (a + string.byte(data, i)) % 65521
+		b = (b + a) % 65521
+	end
+	return ((b << 16) | a) & 0xFFFFFFFF
+end
+
+local crc32Table = nil
+
+local function getCrc32Table()
+	if crc32Table then
+		return crc32Table
+	end
+
+	crc32Table = {}
+	for value = 0, 255 do
+		local crc = value
+		for _ = 1, 8 do
+			if (crc & 1) ~= 0 then
+				crc = (crc >> 1) ~ 0xEDB88320
+			else
+				crc = crc >> 1
+			end
+		end
+		crc32Table[value] = crc & 0xFFFFFFFF
+	end
+	return crc32Table
+end
+
+--- Calcula CRC-32/ISO-HDLC, usado por todos os chunks PNG.
+local function crc32(data)
+	local crc = 0xFFFFFFFF
+	local lookup = getCrc32Table()
+	for i = 1, #data do
+		local index = (crc ~ string.byte(data, i)) & 0xFF
+		crc = ((crc >> 8) ~ lookup[index]) & 0xFFFFFFFF
+	end
+	return (~crc) & 0xFFFFFFFF
+end
+
+--- Cria um fluxo zlib válido usando blocos DEFLATE sem compressão.
+--- O texto dos metadados DMI é pequeno; priorizamos portabilidade e uma escrita
+--- determinística em Lua puro em vez de implementar um compressor Huffman.
+local function deflateZlibStored(data)
+	local parts = { string.char(0x78, 0x01) }
+	local pos = 1
+
+	repeat
+		local remaining = #data - pos + 1
+		local length = math.min(math.max(remaining, 0), 65535)
+		local isFinal = (pos + length) > #data
+		local inverse = 0xFFFF - length
+
+		-- BFINAL + BTYPE=00 ocupam o primeiro byte; o bloco já está alinhado.
+		parts[#parts + 1] = string.char(isFinal and 1 or 0)
+		parts[#parts + 1] = string.char(
+			length & 0xFF,
+			(length >> 8) & 0xFF,
+			inverse & 0xFF,
+			(inverse >> 8) & 0xFF
+		)
+		if length > 0 then
+			parts[#parts + 1] = data:sub(pos, pos + length - 1)
+		end
+		pos = pos + length
+	until pos > #data
+
+	parts[#parts + 1] = packU32BE(adler32(data))
+	return table.concat(parts)
+end
+
+--- Monta um chunk PNG completo: length + type + data + CRC.
+local function makePngChunk(chunkType, chunkData)
+	if type(chunkType) ~= "string" or #chunkType ~= 4 then
+		return nil, "O tipo de um chunk PNG deve ter exatamente 4 bytes."
+	end
+	chunkData = chunkData or ""
+	local body = chunkType .. chunkData
+	return packU32BE(#chunkData) .. body .. packU32BE(crc32(body))
+end
+
+--- Cria o chunk zTXt/Description esperado por um arquivo DMI.
+local function makeDmiZtxtChunk(description)
+	local compressed = deflateZlibStored(description)
+	return makePngChunk("zTXt", "Description\0" .. string.char(0) .. compressed)
+end
+
+--- Insere ou substitui o zTXt/Description antes do primeiro IDAT.
+--- Outros chunks zTXt são preservados.
+local function upsertDmiDescription(pngData, description)
+	local pngSignature = "\137PNG\r\n\26\n"
+	if pngData:sub(1, 8) ~= pngSignature then
+		return nil, "O arquivo temporário não possui uma assinatura PNG válida."
+	end
+
+	local dmiChunk, chunkError = makeDmiZtxtChunk(description)
+	if not dmiChunk then
+		return nil, chunkError
+	end
+
+	local output = { pngSignature }
+	local pos = 9
+	local inserted = false
+	local foundIend = false
+
+	while pos <= #pngData do
+		local length = readU32BE(pngData, pos)
+		if not length then
+			return nil, "Chunk PNG truncado na posição " .. pos .. "."
+		end
+
+		local chunkEnd = pos + 12 + length - 1
+		if chunkEnd > #pngData then
+			return nil, "Chunk PNG ultrapassa o fim do arquivo."
+		end
+
+		local chunkType = pngData:sub(pos + 4, pos + 7)
+		local chunkData = pngData:sub(pos + 8, pos + 7 + length)
+		local isDmiDescription = chunkType == "zTXt" and chunkData:sub(1, 12) == "Description\0"
+
+		if chunkType == "IDAT" and not inserted then
+			output[#output + 1] = dmiChunk
+			inserted = true
+		end
+
+		if not isDmiDescription then
+			output[#output + 1] = pngData:sub(pos, chunkEnd)
+		end
+
+		pos = chunkEnd + 1
+		if chunkType == "IEND" then
+			foundIend = true
+			break
+		end
+	end
+
+	if not inserted then
+		return nil, "O PNG não contém um chunk IDAT."
+	end
+	if not foundIend then
+		return nil, "O PNG não contém um chunk IEND."
+	end
+	return table.concat(output)
+end
+
+-- =============================================================================
 -- PARSE DE METADADOS DMI
 -- =============================================================================
 
@@ -426,9 +598,16 @@ local function trim(text)
 	return (text:gsub("^%s+", ""):gsub("%s+$", ""))
 end
 
+local function unescapeDmiString(value)
+	return (value:gsub("\\(.)", function(escaped)
+		local replacements = { n = "\n", r = "\r", t = "\t", ['"'] = '"', ["\\"] = "\\" }
+		return replacements[escaped] or ("\\" .. escaped)
+	end))
+end
+
 --- Faz o parse do texto (já descomprimido) do bloco "Description" de um DMI.
 --- Retorna uma lista ordenada de icon states:
----   { { name=string, dirs=number, frames=number, movement=bool, index=number }, ... }
+---   { { name, dirs, frames, delays, loop, rewind, movement, index }, ... }
 --- A ordem reflete a ordem dos tiles na folha. Cada state ocupa dirs*frames tiles.
 --- @param text string  Texto do metadado DMI já inflado.
 --- @return table       Lista de states (pode ser vazia se nada casar).
@@ -439,7 +618,16 @@ local function parseDmiMetadataText(text)
 		local line = trim(rawLine)
 		local stateName = line:match('^state%s*=%s*"(.*)"%s*$')
 		if stateName ~= nil then
-			current = { name = stateName, dirs = 1, frames = 1, movement = false, index = #states + 1 }
+			current = {
+				name = unescapeDmiString(stateName),
+				dirs = 1,
+				frames = 1,
+				delays = nil,
+				loop = nil,
+				rewind = false,
+				movement = false,
+				index = #states + 1,
+			}
 			table.insert(states, current)
 		elseif current then
 			local key, value = line:match("^(%w+)%s*=%s*(.+)$")
@@ -447,6 +635,18 @@ local function parseDmiMetadataText(text)
 				current.dirs = tonumber(value) or current.dirs
 			elseif key == "frames" then
 				current.frames = tonumber(value) or current.frames
+			elseif key == "delay" then
+				current.delays = {}
+				for item in value:gmatch("[^,]+") do
+					local delay = tonumber(trim(item))
+					if delay then
+						table.insert(current.delays, delay)
+					end
+				end
+			elseif key == "loop" then
+				current.loop = tonumber(value)
+			elseif key == "rewind" then
+				current.rewind = tonumber(value) == 1
 			elseif key == "movement" then
 				current.movement = tonumber(value) == 1
 			end
@@ -455,13 +655,127 @@ local function parseDmiMetadataText(text)
 	return states
 end
 
+local function isFiniteNumber(value)
+	return type(value) == "number" and value == value and value > -math.huge and value < math.huge
+end
+
+local function isPositiveInteger(value)
+	return isFiniteNumber(value) and value > 0 and value == math.floor(value)
+end
+
+local function formatDmiNumber(value)
+	if value == math.floor(value) then
+		return tostring(math.floor(value))
+	end
+	return (string.format("%.6f", value):gsub("0+$", ""):gsub("%.$", ""))
+end
+
+local function escapeDmiString(value)
+	return value:gsub("\\", "\\\\"):gsub('"', '\\"'):gsub("\r", "\\r"):gsub("\n", "\\n")
+end
+
+--- Valida e serializa um modelo independente da interface do Aseprite.
+--- Retorna o texto Description e a contagem total de tiles.
+local function serializeDmiDescription(model)
+	if type(model) ~= "table" then
+		return nil, "O modelo DMI deve ser uma tabela."
+	end
+	if not isPositiveInteger(model.width) or not isPositiveInteger(model.height) then
+		return nil, "Largura e altura dos tiles devem ser inteiros positivos."
+	end
+	if type(model.states) ~= "table" or #model.states == 0 then
+		return nil, "A exportação precisa conter ao menos um state."
+	end
+
+	local lines = {
+		"# BEGIN DMI",
+		"version = 4.0",
+		"\twidth = " .. model.width,
+		"\theight = " .. model.height,
+	}
+	local totalTiles = 0
+
+	for index, state in ipairs(model.states) do
+		if type(state.name) ~= "string" then
+			return nil, "O nome do state " .. index .. " deve ser texto."
+		end
+		if state.dirs ~= 1 and state.dirs ~= 4 and state.dirs ~= 8 then
+			return nil, "O state " .. index .. " deve usar 1, 4 ou 8 direções."
+		end
+		if not isPositiveInteger(state.frames) then
+			return nil, "A quantidade de frames do state " .. index .. " deve ser um inteiro positivo."
+		end
+		if state.delays ~= nil then
+			if type(state.delays) ~= "table" or #state.delays ~= state.frames then
+				return nil, "O state " .. index .. " precisa ter um delay para cada frame."
+			end
+			for delayIndex, delay in ipairs(state.delays) do
+				if not isFiniteNumber(delay) or delay <= 0 then
+					return nil,
+						"O delay " .. delayIndex .. " do state " .. index .. " deve ser um número positivo."
+				end
+			end
+		end
+		if state.loop ~= nil and (not isFiniteNumber(state.loop) or state.loop < 0 or state.loop ~= math.floor(state.loop)) then
+			return nil, "O loop do state " .. index .. " deve ser um inteiro não negativo."
+		end
+
+		lines[#lines + 1] = 'state = "' .. escapeDmiString(state.name) .. '"'
+		lines[#lines + 1] = "\tdirs = " .. state.dirs
+		lines[#lines + 1] = "\tframes = " .. state.frames
+		if state.delays then
+			local delayParts = {}
+			for _, delay in ipairs(state.delays) do
+				delayParts[#delayParts + 1] = formatDmiNumber(delay)
+			end
+			lines[#lines + 1] = "\tdelay = " .. table.concat(delayParts, ",")
+		end
+		if state.loop ~= nil then
+			lines[#lines + 1] = "\tloop = " .. formatDmiNumber(state.loop)
+		end
+		if state.rewind == true or state.rewind == 1 then
+			lines[#lines + 1] = "\trewind = 1"
+		end
+		if state.movement == true or state.movement == 1 then
+			lines[#lines + 1] = "\tmovement = 1"
+		end
+
+		totalTiles = totalTiles + (state.dirs * state.frames)
+	end
+
+	lines[#lines + 1] = "# END DMI"
+	lines[#lines + 1] = ""
+	return table.concat(lines, "\n"), totalTiles
+end
+
 --- Resumo legível de uma lista de states (para diálogos de status).
 local function summarizeStates(states)
 	local lines = {}
 	for _, s in ipairs(states) do
 		local label = (s.name == "" and '"" (sem nome)') or ('"' .. s.name .. '"')
-		local mv = s.movement and " (movement)" or ""
-		table.insert(lines, string.format("%d) %s — %d dir × %d frames%s", s.index, label, s.dirs, s.frames, mv))
+		local flags = {}
+		if s.movement then
+			flags[#flags + 1] = "movement"
+		end
+		if s.rewind then
+			flags[#flags + 1] = "rewind"
+		end
+		if s.loop ~= nil then
+			flags[#flags + 1] = "loop=" .. s.loop
+		end
+		local suffix = (#flags > 0) and (" (" .. table.concat(flags, ", ") .. ")") or ""
+		local delay = ""
+		if s.delays and #s.delays > 0 then
+			local values = {}
+			for _, value in ipairs(s.delays) do
+				values[#values + 1] = formatDmiNumber(value)
+			end
+			delay = " — delay " .. table.concat(values, ",")
+		end
+		table.insert(
+			lines,
+			string.format("%d) %s — %d dir × %d frames%s%s", s.index, label, s.dirs, s.frames, suffix, delay)
+		)
 	end
 	return table.concat(lines, "\n")
 end
@@ -523,6 +837,8 @@ local function composeLayers(layerList, frameIndex, w, h, colorMode)
 end
 
 local DIR_NAMES = { "Sul", "Norte", "Leste", "Oeste" }
+local DIR_NAMES_8 = { "Sul", "Norte", "Leste", "Oeste", "Sudeste", "Sudoeste", "Nordeste", "Noroeste" }
+local DIR_NAMES_BY_COUNT = { [1] = { "Sul" }, [4] = DIR_NAMES, [8] = DIR_NAMES_8 }
 local DIR_OFFSETS = { Sul = 0, Norte = 1, Leste = 2, Oeste = 3 }
 
 local DIR_ALIASES = {
@@ -546,6 +862,24 @@ local DIR_ALIASES = {
 	w = "Oeste",
 	west = "Oeste",
 	esquerda = "Oeste",
+	se = "Sudeste",
+	sudeste = "Sudeste",
+	southeast = "Sudeste",
+	baixo_direita = "Sudeste",
+	sw = "Sudoeste",
+	so = "Sudoeste",
+	sudoeste = "Sudoeste",
+	southwest = "Sudoeste",
+	baixo_esquerda = "Sudoeste",
+	ne = "Nordeste",
+	nordeste = "Nordeste",
+	northeast = "Nordeste",
+	cima_direita = "Nordeste",
+	nw = "Noroeste",
+	no = "Noroeste",
+	noroeste = "Noroeste",
+	northwest = "Noroeste",
+	cima_esquerda = "Noroeste",
 }
 
 local function normalizeDirName(text)
@@ -643,6 +977,230 @@ local function parseTagExportConfig(tag)
 	return config
 end
 
+local function parseUserDataFields(text)
+	local fields = {}
+	if not text or text == "" then
+		return fields
+	end
+	for rawLine in (text .. "\n"):gmatch("(.-)\n") do
+		local key, value = rawLine:match("^%s*([%a_][%w_]*)%s*=%s*(.-)%s*$")
+		if key then
+			fields[key:lower()] = value
+		end
+	end
+	return fields
+end
+
+local function parseBooleanOption(value, fieldName)
+	if value == nil then
+		return false, nil
+	end
+	local normalized = trim(value):lower()
+	if normalized == "1" or normalized == "true" or normalized == "sim" or normalized == "yes" then
+		return true, nil
+	end
+	if normalized == "0" or normalized == "false" or normalized == "não" or normalized == "nao" or normalized == "no" then
+		return false, nil
+	end
+	return nil, fieldName .. " deve ser 0/1, true/false ou sim/não."
+end
+
+local function parseDirectionList(text)
+	local directions, invalid = {}, {}
+	if not text or trim(text) == "" then
+		return directions, invalid
+	end
+	for token in text:gmatch("[^,%s]+") do
+		local direction = normalizeDirName(token)
+		if direction then
+			directions[#directions + 1] = direction
+		else
+			invalid[#invalid + 1] = token
+		end
+	end
+	return directions, invalid
+end
+
+local function stripLegacyDirectionMarkers(name)
+	local cleaned = name
+	cleaned = cleaned:gsub("%s*%[1%s*:%s*[^%]]+%]", "")
+	cleaned = cleaned:gsub("%s*%[1dir%s*:%s*[^%]]+%]", "")
+	cleaned = cleaned:gsub("%s*%[dirs%s*=%s*1%s*:%s*[^%]]+%]", "")
+	cleaned = cleaned:gsub("%s*%[1%]", "")
+	cleaned = cleaned:gsub("%s*%[1dir%]", "")
+	cleaned = cleaned:gsub("%s+dirs%s*=%s*1%s*$", "")
+	return trim(cleaned)
+end
+
+--- Converte nome + User Data de uma tag na convenção de exportação nativa.
+--- Campos reconhecidos no User Data: state, dirs, sources, rewind, movement e loop.
+local function parseDmiTagOptions(tag)
+	local name = tag.name or ""
+	local userData = tag.data or ""
+	local fields = parseUserDataFields(userData)
+	local legacy = parseTagExportConfig(tag)
+
+	local dirs = legacy.dirCount
+	if fields.dirs ~= nil then
+		dirs = tonumber(fields.dirs)
+	end
+	if dirs ~= 1 and dirs ~= 4 and dirs ~= 8 then
+		return nil, "dirs deve ser 1, 4 ou 8."
+	end
+
+	local sourceDirs = legacy.sourceDirs
+	local invalidDirs = legacy.invalidDirs
+	if fields.sources ~= nil then
+		sourceDirs, invalidDirs = parseDirectionList(fields.sources)
+	end
+	if #invalidDirs > 0 then
+		return nil, "direção desconhecida em sources: " .. table.concat(invalidDirs, ", ") .. "."
+	end
+	if dirs == 1 and sourceDirs and #sourceDirs == 0 then
+		return nil, "sources não pode ficar vazio quando dirs=1."
+	end
+	if dirs ~= 1 and sourceDirs and #sourceDirs > 0 then
+		return nil, "sources só pode ser usado quando dirs=1."
+	end
+
+	local rewind, rewindError = parseBooleanOption(fields.rewind, "rewind")
+	if rewindError then
+		return nil, rewindError
+	end
+	local movement, movementError = parseBooleanOption(fields.movement, "movement")
+	if movementError then
+		return nil, movementError
+	end
+
+	local loop = nil
+	if fields.loop ~= nil then
+		loop = tonumber(fields.loop)
+		if not isFiniteNumber(loop) or loop < 0 or loop ~= math.floor(loop) then
+			return nil, "loop deve ser um inteiro não negativo."
+		end
+	end
+
+	local stateName = fields.state
+	if stateName == nil then
+		stateName = stripLegacyDirectionMarkers(name)
+	end
+
+	return {
+		name = stateName,
+		dirs = dirs,
+		sourceDirs = sourceDirs,
+		rewind = rewind,
+		movement = movement,
+		loop = loop,
+	}
+end
+
+--- Constrói o modelo DMI e a ordem dos tiles a partir de dados normalizados da
+--- timeline. `durations` usa segundos, como Frame.duration na API do Aseprite.
+local function buildTimelineDmiModel(width, height, frameCount, tags, durations)
+	if not isPositiveInteger(width) or not isPositiveInteger(height) then
+		return nil, "As dimensões do sprite devem ser inteiros positivos."
+	end
+	if not isPositiveInteger(frameCount) then
+		return nil, "A timeline não possui frames."
+	end
+	if type(tags) ~= "table" or #tags == 0 then
+		return nil, "A timeline precisa ter ao menos uma tag; cada tag representa um state."
+	end
+
+	local orderedTags = {}
+	for _, tag in ipairs(tags) do
+		if not isPositiveInteger(tag.fromFrame) or not isPositiveInteger(tag.toFrame) or tag.fromFrame > tag.toFrame then
+			return nil, 'A tag "' .. (tag.name or "") .. '" possui um intervalo inválido.'
+		end
+		orderedTags[#orderedTags + 1] = tag
+	end
+	table.sort(orderedTags, function(a, b)
+		return a.fromFrame < b.fromFrame
+	end)
+
+	local model = { width = width, height = height, states = {}, tiles = {} }
+	local expectedFrame = 1
+	local stateKeys = {}
+
+	for tagIndex, tag in ipairs(orderedTags) do
+		local fromFrame = tag.fromFrame
+		local toFrame = tag.toFrame
+		local label = (tag.name and tag.name ~= "") and tag.name or ("tag " .. tagIndex)
+
+		if not isPositiveInteger(fromFrame) or not isPositiveInteger(toFrame) or fromFrame > toFrame then
+			return nil, 'A tag "' .. label .. '" possui um intervalo inválido.'
+		end
+		if toFrame > frameCount then
+			return nil, 'A tag "' .. label .. '" ultrapassa o fim da timeline.'
+		end
+		if fromFrame > expectedFrame then
+			return nil,
+				string.format("A timeline possui frames sem tag entre %d e %d.", expectedFrame, fromFrame - 1)
+		end
+		if fromFrame < expectedFrame then
+			return nil, 'A tag "' .. label .. '" sobrepõe outra tag.'
+		end
+
+		local options, optionsError = parseDmiTagOptions(tag)
+		if not options then
+			return nil, 'Configuração inválida na tag "' .. label .. '": ' .. optionsError
+		end
+		local key = options.name .. "\0" .. tostring(options.movement)
+		if stateKeys[key] then
+			return nil, 'State duplicado na tag "' .. label .. '": nome e movement iguais aos de "' .. stateKeys[key] .. '".'
+		end
+		stateKeys[key] = label
+
+		local frameTotal = toFrame - fromFrame + 1
+		local state = {
+			name = options.name,
+			dirs = options.dirs,
+			frames = frameTotal,
+			delays = {},
+			loop = options.loop,
+			rewind = options.rewind,
+			movement = options.movement,
+			tiles = {},
+		}
+
+		for frame = fromFrame, toFrame do
+			local duration = durations[frame]
+			if not isFiniteNumber(duration) or duration <= 0 then
+				return nil, string.format("O frame %d precisa ter uma duração positiva.", frame)
+			end
+			-- DMI usa décimos de segundo; Frame.duration usa segundos.
+			state.delays[#state.delays + 1] = duration * 10
+
+			if state.dirs == 1 then
+				local direction = "Sul"
+				if options.sourceDirs and #options.sourceDirs > 0 then
+					local sourceIndex = ((frame - fromFrame) % #options.sourceDirs) + 1
+					direction = options.sourceDirs[sourceIndex]
+				end
+				local tile = { dir = direction, frame = frame }
+				state.tiles[#state.tiles + 1] = tile
+				model.tiles[#model.tiles + 1] = tile
+			else
+				for _, direction in ipairs(DIR_NAMES_BY_COUNT[state.dirs]) do
+					local tile = { dir = direction, frame = frame }
+					state.tiles[#state.tiles + 1] = tile
+					model.tiles[#model.tiles + 1] = tile
+				end
+			end
+		end
+
+		model.states[#model.states + 1] = state
+		expectedFrame = toFrame + 1
+	end
+
+	if expectedFrame <= frameCount then
+		return nil, string.format("A timeline possui frames sem tag entre %d e %d.", expectedFrame, frameCount)
+	end
+
+	return model
+end
+
 -- =============================================================================
 -- UTILITÁRIOS DE LAYERS
 -- =============================================================================
@@ -676,6 +1234,326 @@ local function expandToImageLayers(node)
 		recurse(node)
 	end
 	return result
+end
+
+local function findLayerOptionForDirection(layerOptions, direction)
+	local found = nil
+	for _, option in ipairs(layerOptions) do
+		local leaf = option:match("([^/]+)$") or option
+		if normalizeDirName(leaf) == direction then
+			if found then return nil end
+			found = option
+		end
+	end
+	return found
+end
+
+-- Um grupo direcional é uma unidade: aliases dentro dele não são candidatos.
+local function resolveDirectionalLayers(sprite, model)
+	local candidates = {}
+	local function visit(parent)
+		for _, layer in ipairs(parent.layers) do
+			local dir = normalizeDirName(layer.name)
+			if dir then
+				candidates[dir] = candidates[dir] or {}
+				table.insert(candidates[dir], layer)
+			elseif layer.isGroup then
+				visit(layer)
+			end
+		end
+	end
+	visit(sprite)
+	local selected = {}
+	for _, tile in ipairs(model.tiles) do
+		local matches = candidates[tile.dir] or {}
+		if #matches == 0 then
+			return nil, "Falta uma layer/grupo para " .. tile.dir .. ". Nomeie as direções ou use Exportar DMI da Timeline."
+		elseif #matches > 1 then
+			return nil, "Há mais de uma layer/grupo para " .. tile.dir .. ". Use Exportar DMI da Timeline para escolher."
+		end
+		selected[tile.dir] = matches[1]
+	end
+	return selected
+end
+
+local function collectTimelineModelFromSprite(sprite)
+	local tags = {}
+	for _, tag in ipairs(sprite.tags) do
+		tags[#tags + 1] = {
+			name = tag.name or "",
+			data = tag.data or "",
+			fromFrame = frameNumber(tag.fromFrame),
+			toFrame = frameNumber(tag.toFrame),
+		}
+	end
+
+	local durations = {}
+	for index, frame in ipairs(sprite.frames) do
+		durations[index] = frame.duration
+	end
+
+	return buildTimelineDmiModel(sprite.width, sprite.height, #sprite.frames, tags, durations)
+end
+
+local function composeTimelineDmiSheet(sprite, model, selectedLayers, totalCols)
+	if #model.tiles == 0 then
+		return nil, "Nenhum tile foi gerado a partir da timeline."
+	end
+	if not isPositiveInteger(totalCols) then
+		return nil, "Colunas deve ser um inteiro positivo."
+	end
+	for _, tile in ipairs(model.tiles) do
+		local node = selectedLayers[tile.dir]
+		if not node or #expandToImageLayers(node) == 0 then
+			return nil, "Nenhuma layer de imagem foi selecionada para " .. tile.dir .. "."
+		end
+	end
+
+	-- Renderizar uma cópia preserva visibilidade, undo, seleção e cels do mestre.
+	-- O renderer do Aseprite aplica grupos, blend modes, opacidade e paletas.
+	local activeSprite, activeFrame, activeLayer = app.activeSprite, app.frame, app.layer
+	local copy
+	local ok, result = pcall(function()
+		copy = Sprite(sprite)
+		local copies, visibility = {}, {}
+		local function pairLayers(original, duplicate)
+			for index, layer in ipairs(original.layers) do
+				local other = duplicate.layers[index]
+				copies[#copies + 1] = { original = layer, copy = other }
+				visibility[other] = other.isVisible
+				if layer.isGroup then pairLayers(layer, other) end
+			end
+		end
+		pairLayers(sprite, copy)
+		local rows = math.ceil(#model.tiles / totalCols)
+		local sheet = Image(sprite.width * totalCols, sprite.height * rows, ColorMode.RGB)
+		local previousDirection
+		for index, tile in ipairs(model.tiles) do
+			if previousDirection ~= tile.dir then
+				for layer, visible in pairs(visibility) do layer.isVisible = visible end
+				local selected
+				for _, pair in ipairs(copies) do
+					if pair.original == selectedLayers[tile.dir] then selected = pair.copy; break end
+				end
+				assert(selected, "Layer fora do sprite.")
+				local node = selected
+				while node ~= copy do
+					for _, sibling in ipairs(node.parent.layers) do
+						sibling.isVisible = sibling == node
+					end
+					node = node.parent
+				end
+				previousDirection = tile.dir
+			end
+			local image = Image(sprite.width, sprite.height, ColorMode.RGB)
+			image:drawSprite(copy, tile.frame)
+			local position = index - 1
+			sheet:drawImage(image, Point(position % totalCols * sprite.width, math.floor(position / totalCols) * sprite.height))
+		end
+		return sheet
+	end)
+	if copy then copy:close() end
+	if activeSprite then
+		app.activeSprite = activeSprite
+		app.frame = activeFrame
+		app.layer = activeLayer
+	end
+	if not ok then return nil, "Falha ao compor direções: " .. tostring(result) end
+	return result
+end
+
+local temporaryFileCounter = 0
+
+local function makeTemporaryPngPath()
+	temporaryFileCounter = temporaryFileCounter + 1
+	local unique = tostring(os.time())
+		.. "-"
+		.. tostring(math.floor(os.clock() * 1000000))
+		.. "-"
+		.. temporaryFileCounter
+	return app.fs.joinPath(app.fs.tempPath, "aseprite-dmi-export-" .. unique .. ".png")
+end
+
+local function removeTemporaryFile(filename)
+	if not app.fs.isFile(filename) then
+		return
+	end
+	local ok, removed = pcall(os.remove, filename)
+	if (not ok or not removed) and app.fs.isFile(filename) then
+		safeRemoveFile(filename)
+	end
+end
+
+local function saveSheetAsDmi(sheet, description, outputPath)
+	local tempPngFile = makeTemporaryPngPath()
+
+	local saved, saveError = pcall(function()
+		-- A folha nativa é RGBA, inclusive quando a timeline usa paletas.
+		assert(sheet:saveAs(tempPngFile) ~= false, "Aseprite não salvou o PNG.")
+	end)
+	if not saved then
+		removeTemporaryFile(tempPngFile)
+		return nil, "Não foi possível salvar o PNG temporário: " .. tostring(saveError)
+	end
+
+	local tempFile = io.open(tempPngFile, "rb")
+	if not tempFile then
+		removeTemporaryFile(tempPngFile)
+		return nil, "Não foi possível abrir o PNG temporário."
+	end
+	local pngData = tempFile:read("*all")
+	tempFile:close()
+	removeTemporaryFile(tempPngFile)
+
+	local dmiData, metadataError = upsertDmiDescription(pngData, description)
+	if not dmiData then
+		return nil, metadataError
+	end
+
+	local outputFile = io.open(outputPath, "wb")
+	if not outputFile then
+		return nil, "Não foi possível criar o arquivo: " .. outputPath
+	end
+	local wrote, writeError = pcall(function()
+		assert(outputFile:write(dmiData))
+		assert(outputFile:close())
+	end)
+	if not wrote then
+		pcall(function()
+			outputFile:close()
+		end)
+		return nil, "Falha ao gravar o arquivo DMI: " .. tostring(writeError)
+	end
+	return true
+end
+
+-- API sem diálogos, compartilhada pelo atalho, menu e testes em batch.
+local function exportTimelineToFile(sprite, outputPath, selectedLayers, columns)
+	if not sprite then return nil, "Nenhum sprite aberto para exportar." end
+	if type(outputPath) ~= "string" or outputPath == "" then
+		return nil, "Informe o arquivo .dmi de saída."
+	end
+	if app.fs.fileExtension(outputPath):lower() ~= "dmi" then
+		return nil, "O destino precisa ter extensão .dmi."
+	end
+	if sprite.filename ~= "" and app.fs.normalizePath(outputPath) == app.fs.normalizePath(sprite.filename) then
+		return nil, "O destino não pode ser o próprio arquivo aberto."
+	end
+	local model, err = collectTimelineModelFromSprite(sprite)
+	if not model then return nil, err end
+	local description, count = serializeDmiDescription(model)
+	if not description then return nil, count end
+	if count ~= #model.tiles then return nil, "Contagem de tiles incompatível com os metadados." end
+	if not selectedLayers then
+		selectedLayers, err = resolveDirectionalLayers(sprite, model)
+		if not selectedLayers then return nil, err end
+	end
+	local sheet
+	sheet, err = composeTimelineDmiSheet(sprite, model, selectedLayers, columns or math.ceil(math.sqrt(count)))
+	if not sheet then return nil, err end
+	local saved
+	saved, err = saveSheetAsDmi(sheet, description, outputPath)
+	if not saved then return nil, err end
+	return model
+end
+
+local function quickExportDmi()
+	local sprite = app.activeSprite
+	if not sprite then return app.alert("Nenhum sprite aberto para exportar.") end
+	local extension = app.fs.fileExtension(sprite.filename):lower()
+	if extension ~= "aseprite" and extension ~= "ase" then
+		return app.alert("Salve o mestre como .aseprite antes da exportação rápida, ou use Exportar DMI da Timeline para escolher o destino.")
+	end
+	local outputPath = app.fs.filePathAndTitle(sprite.filename) .. ".dmi"
+	local model, err = exportTimelineToFile(sprite, outputPath)
+	if not model then return app.alert({ title = "Não foi possível exportar DMI", text = err }) end
+	-- Sem confirmação modal: o atalho pode ser usado repetidamente durante a edição.
+	app.tip { text = string.format("DMI exportado: %s (%d states, %d tiles)", outputPath, #model.states, #model.tiles) }
+end
+
+--- Exporta folha e metadados diretamente das tags da timeline.
+local function exportDmiFromTimeline()
+	local sprite = app.activeSprite
+	if not sprite then
+		return app.alert("Nenhum sprite aberto para exportar.")
+	end
+
+	local model, modelError = collectTimelineModelFromSprite(sprite)
+	if not model then
+		return app.alert({ title = "Timeline inválida", text = modelError })
+	end
+
+	local description, totalTiles = serializeDmiDescription(model)
+	if not description then
+		return app.alert({ title = "Metadados inválidos", text = totalTiles })
+	end
+
+	local layerOptions = {}
+	local layerRefs = {}
+	collectLayerOptions(sprite, "", layerOptions, layerRefs)
+	if #layerOptions == 0 then
+		return app.alert("Não há layers ou grupos para exportar.")
+	end
+	table.insert(layerOptions, 1, "(selecione)")
+
+	local directionFields = {
+		{ direction = "Sul", id = "layerSouth", label = "Layer Sul:" },
+		{ direction = "Norte", id = "layerNorth", label = "Layer Norte:" },
+		{ direction = "Leste", id = "layerEast", label = "Layer Leste:" },
+		{ direction = "Oeste", id = "layerWest", label = "Layer Oeste:" },
+		{ direction = "Sudeste", id = "layerSoutheast", label = "Layer Sudeste:" },
+		{ direction = "Sudoeste", id = "layerSouthwest", label = "Layer Sudoeste:" },
+		{ direction = "Nordeste", id = "layerNortheast", label = "Layer Nordeste:" },
+		{ direction = "Noroeste", id = "layerNorthwest", label = "Layer Noroeste:" },
+	}
+
+	local suggestedColumns = math.max(1, math.ceil(math.sqrt(totalTiles)))
+	local automaticLayers = resolveDirectionalLayers(sprite, model) or {}
+	local usedDirections = {}
+	for _, tile in ipairs(model.tiles) do usedDirections[tile.dir] = true end
+	local dlg = Dialog("Exportar DMI da Timeline")
+	dlg:label({ text = string.format("%d state(s), %d tile(s)", #model.states, totalTiles) })
+	for _, field in ipairs(directionFields) do
+		if usedDirections[field.direction] then
+			local option = findLayerOptionForDirection(layerOptions, field.direction) or "(selecione)"
+			for label, layer in pairs(layerRefs) do
+				if layer == automaticLayers[field.direction] then option = label; break end
+			end
+			dlg:combobox({ id = field.id, label = field.label, option = option, options = layerOptions })
+		end
+	end
+	dlg:number({ id = "columns", label = "Colunas:", text = tostring(suggestedColumns), decimals = 0 })
+	dlg:file({ id = "file", label = "Salvar DMI como:", filetypes = { "dmi" }, save = true })
+	dlg:button({ id = "ok", text = "Exportar", focus = true })
+	dlg:button({ id = "cancel", text = "Cancelar" })
+	dlg:show()
+
+	if not (dlg.data.ok and type(dlg.data.file) == "string" and dlg.data.file ~= "") then
+		return
+	end
+	local outputPath = dlg.data.file
+	if app.fs.fileExtension(outputPath) == "" then
+		outputPath = outputPath .. ".dmi"
+	end
+
+	local selectedLayers = {}
+	for _, field in ipairs(directionFields) do
+		selectedLayers[field.direction] = layerRefs[dlg.data[field.id]]
+	end
+
+	local saved, exportError = exportTimelineToFile(sprite, outputPath, selectedLayers, tonumber(dlg.data.columns) or suggestedColumns)
+	if not saved then
+		return app.alert({ title = "Falha ao exportar DMI", text = exportError })
+	end
+
+	app.alert(
+		string.format(
+			"DMI exportado com sucesso.\n%d state(s), %d tile(s).\n%s",
+			#model.states,
+			totalTiles,
+			outputPath
+		)
+	)
 end
 
 -- =============================================================================
@@ -1586,6 +2464,20 @@ local function showMainDialog()
 
 	dlg:separator({ text = "Arquivo DMI (com metadados)" })
 	dlg:button({
+		id = "quickExportDMI",
+		text = "Exportar DMI rápido",
+		onclick = quickExportDmi,
+	})
+	dlg:button({
+		id = "exportTimelineDMI",
+		text = "Exportar DMI da Timeline",
+		onclick = function()
+			dlg:close()
+			exportDmiFromTimeline()
+			showMainDialog()
+		end,
+	})
+	dlg:button({
 		id = "importDMI",
 		text = "Importar DMI",
 		onclick = function()
@@ -1739,4 +2631,34 @@ end
 -- =============================================================================
 -- PONTO DE ENTRADA
 -- =============================================================================
-showMainDialog()
+
+-- Permite executar testes dos helpers puros com o interpretador Lua comum,
+-- sem carregar a interface do Aseprite.
+if rawget(_G, "app") == nil or (...) == "library" then
+	return {
+		adler32 = adler32,
+		crc32 = crc32,
+		deflateZlibStored = deflateZlibStored,
+		inflateZlib = inflateZlib,
+		makePngChunk = makePngChunk,
+		makeDmiZtxtChunk = makeDmiZtxtChunk,
+		upsertDmiDescription = upsertDmiDescription,
+		parseDmiMetadataText = parseDmiMetadataText,
+		parseDmiTagOptions = parseDmiTagOptions,
+		buildTimelineDmiModel = buildTimelineDmiModel,
+		serializeDmiDescription = serializeDmiDescription,
+		collectTimelineModelFromSprite = collectTimelineModelFromSprite,
+		resolveDirectionalLayers = resolveDirectionalLayers,
+		exportTimelineToFile = exportTimelineToFile,
+		quickExportDmi = quickExportDmi,
+		parseStatesFromRawChunk = parseStatesFromRawChunk,
+	}
+end
+
+if app.params["dmi-output"] then
+	local model, err = exportTimelineToFile(app.activeSprite, app.params["dmi-output"])
+	assert(model, err)
+	print(string.format("DMI exportado: %d states, %d tiles", #model.states, #model.tiles))
+else
+	showMainDialog()
+end
