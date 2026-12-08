@@ -1,3 +1,27 @@
+--------- Fluxo recomendado: DMI com um clique
+
+1. Coloque Aseprite2DmiSheet.lua e AsepriteExportDMI.lua juntos na pasta de scripts.
+2. Abra Model/Frames-DMI.aseprite para testar o modelo já configurado.
+3. Execute File > Scripts > AsepriteExportDMI, ou atribua um atalho ao script.
+
+O DMI será salvo ao lado do mestre com o mesmo nome, substituindo a exportação
+anterior. Não precisa importar DMI nem aprender mapeamento. O script usa a
+edição atual; salvar o .aseprite continua sendo uma operação separada.
+
+Cada tag representa um state (pode abranger vários frames). South, North, East
+e West são reconhecidos automaticamente. Para 8 direções, acrescente Southeast,
+Southwest, Northeast e Northwest. As direções são renderizadas individualmente;
+layers internas ocultas não entram, e as edições visíveis são compostas normalmente.
+
+Para outro destino ou seleção manual de layers, abra Aseprite2DmiSheet e use
+"Exportar DMI da Timeline". A configuração das tags está explicada abaixo.
+
+O modelo preparado tem os mesmos 26 states, opções e tempos do Base.dmi, com
+276 tiles. Os desenhos atuais do Aseprite são mantidos, incluindo roupas.
+O Frames.aseprite original não foi modificado pela preparação.
+
+--------- Fluxos antigos de importação e mapeamento (opcionais)
+
 
 
 
@@ -20,6 +44,48 @@ Você deve escolhe o tamanho do canvas que o icon foi criado, por exemplo 32x32,
 
 em seguida, irá gerar 4 camadas.
 Cada camada terá todos os frames em sequencias corretas separados por direção.
+
+
+
+--------- Exportar DMI diretamente da timeline
+
+No menu do script, use "Exportar DMI da Timeline". Essa opção cria a folha e os
+metadados ao mesmo tempo e não exige importar um DMI base antes.
+
+Cada frame da timeline deve pertencer a exatamente uma tag. Cada tag representa
+um state do DMI. Tags sobrepostas e frames sem tag são recusados para evitar uma
+folha incompatível com os metadados.
+
+O nome da tag é usado como nome do state por padrão. Para configurar o state,
+abra o User Data da tag e escreva uma opção por linha:
+
+state=crashingleg
+dirs=4
+rewind=1
+movement=1
+loop=1
+
+Opções aceitas:
+
+state     nome gravado no DMI
+dirs      quantidade de direções: 1, 4 ou 8 (padrão: 4)
+sources   origem de cada frame quando dirs=1
+rewind    0/1, true/false ou sim/não
+movement  0/1, true/false ou sim/não
+loop      número inteiro não negativo
+
+Exemplo de um state de uma direção que usa desenhos das quatro layers:
+
+state=roundhouse-kick
+dirs=1
+sources=S,L,N,O
+
+A ordem para oito direções é:
+Sul, Norte, Leste, Oeste, Sudeste, Sudoeste, Nordeste, Noroeste.
+
+O delay é calculado automaticamente usando a duração de cada frame na timeline.
+Depois de validar as tags, selecione os grupos/layers de cada direção, a
+quantidade de colunas e o arquivo .dmi de saída.
 
 
 
